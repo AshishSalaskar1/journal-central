@@ -17,6 +17,9 @@ from .db import init_db, make_engine
 from .services.entries import EntryStore
 
 META = ".journal-central"
+# (vault root, import id) of imports being processed right now in this server
+RUNNING: set[tuple[str, int]] = set()
+ACTIVE = ("pending", "rendering", "ocr", "segmenting", "formatting")
 SUBDIRS = ("entries", "scans", "originals")
 
 
@@ -36,6 +39,26 @@ class Vault:
         init_db(self.engine)
         self.factory = sessionmaker(self.engine, expire_on_commit=False)
         self.store = EntryStore(self.root)
+        self._recover_interrupted()
+
+    def _recover_interrupted(self) -> None:
+        """An import left mid-way by a stopped server would otherwise show progress forever."""
+        from .models import Import
+
+        with self.session() as db:
+            for imp in db.query(Import).filter(Import.status.in_(ACTIVE)):
+                if (str(self.root), imp.id) in RUNNING:
+                    continue
+                pages = imp.pages
+                if pages:
+                    for p in pages:
+                        if p.ocr_status != "done":
+                            p.ocr_status, p.ocr_error = "failed", "Interrupted when the app stopped"
+                    imp.status = "review_ocr"
+                    imp.error = None if any(p.ocr_status == "failed" for p in pages) else "Processing was interrupted. Retry to continue."
+                else:
+                    imp.status, imp.error = "failed", "Interrupted when the app stopped. Remove this import and upload the PDF again."
+            db.commit()
 
     @property
     def name(self) -> str:

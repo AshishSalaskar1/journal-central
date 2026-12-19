@@ -114,7 +114,7 @@ function Row({ job, onOpen, refresh }: { job: ImportJob; onOpen: () => void; ref
             {total > 0 && `, ${total} ${total === 1 ? 'page' : 'pages'}`}
           </span>
         </div>
-        <span className={`chip ${job.status}`}>{STATUS_TEXT[job.status] ?? job.status}</span>
+        <span className={`chip ${job.status}`}>{job.status === 'review_ocr' && failedPages.length === 0 ? 'Needs a retry' : (STATUS_TEXT[job.status] ?? job.status)}</span>
         {job.status === 'review' && (
           <button className="btn btn-primary" onClick={onOpen}>Review entries</button>
         )}
@@ -123,7 +123,7 @@ function Row({ job, onOpen, refresh }: { job: ImportJob; onOpen: () => void; ref
             className="btn"
             onClick={() => api.retry(job.id).then(refresh).catch((e) => toast(e.message, 'error'))}
           >
-            <Icon name="retry" size={15} /> Retry failed pages
+            <Icon name="retry" size={15} /> {failedPages.length ? 'Retry failed pages' : 'Retry'}
           </button>
         )}
         {!ACTIVE.includes(job.status) && (
@@ -151,7 +151,11 @@ function Row({ job, onOpen, refresh }: { job: ImportJob; onOpen: () => void; ref
       {job.status !== 'failed' && <Stepper job={job} />}
       {job.status === 'ocr' && total > 0 && <p className="muted job-note">{read} of {total} pages read</p>}
       {job.status === 'review_ocr' && (
-        <p className="job-note bad">Page {failedPages.join(', ')} failed. Retry to read just those pages.</p>
+        <p className="job-note bad">
+          {failedPages.length
+            ? `${failedPages.length === 1 ? 'Page' : 'Pages'} ${failedPages.join(', ')} failed. Retry to read just ${failedPages.length === 1 ? 'that page' : 'those pages'}.`
+            : `${job.error || 'Processing stopped.'} Your pages are already read, so Retry only repeats the last steps.`}
+        </p>
       )}
       {job.status === 'failed' && <p className="job-note bad">{job.error || 'Something went wrong while importing this file.'}</p>}
     </li>

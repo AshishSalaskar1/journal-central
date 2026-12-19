@@ -1,13 +1,13 @@
 import logging
 import re
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 from sqlalchemy.orm import Session
 
 from ..config import settings
 from ..models import DraftEntry, Import, Page
-from ..vault import Vault
+from ..vault import RUNNING, Vault
 from .foundry import LLM
 from .importer import mark_conflicts
 from .pdf import render_pdf
@@ -25,17 +25,20 @@ def _ocr_one(llm: LLM, page_id: int, image_path: Path):
 
 
 def ocr_pages(db: Session, vault: Vault, llm: LLM, imp: Import, only_failed: bool = False) -> None:
+    """Reads pages in parallel and saves each result as it arrives, so progress is live
+    and a crash never loses pages that were already read."""
     todo = [p for p in imp.pages if not only_failed or p.ocr_status != "done"]
+    by_id = {p.id: p for p in todo}
     with ThreadPoolExecutor(settings.ocr_concurrency) as ex:
-        results = list(ex.map(lambda p: _ocr_one(llm, p.id, vault.abs(p.image_path)), todo))
-    by_id = {p.id: p for p in imp.pages}
-    for pid, text, err in results:
-        p = by_id[pid]
-        if err:
-            p.ocr_status, p.ocr_error = "failed", err
-        else:
-            p.ocr_status, p.ocr_text, p.ocr_error = "done", text, None
-    db.commit()
+        futures = [ex.submit(_ocr_one, llm, p.id, vault.abs(p.image_path)) for p in todo]
+        for fut in as_completed(futures):
+            pid, text, err = fut.result()
+            p = by_id[pid]
+            if err:
+                p.ocr_status, p.ocr_error = "failed", err
+            else:
+                p.ocr_status, p.ocr_text, p.ocr_error = "done", text, None
+            db.commit()
 
 
 def merge_marks(text: str) -> str:
@@ -81,45 +84,57 @@ def segment_import(db: Session, vault: Vault, llm: LLM, imp: Import) -> None:
     db.commit()
 
 
+def _process(db: Session, vault: Vault, llm: LLM, imp: Import, only_failed: bool) -> None:
+    imp.status, imp.error = "ocr", None
+    db.commit()
+    ocr_pages(db, vault, llm, imp, only_failed=only_failed)
+    if any(p.ocr_status == "failed" for p in imp.pages):
+        imp.status = "review_ocr"  # user retries failed pages
+        db.commit()
+        return
+    segment_import(db, vault, llm, imp)
+
+
+def _fail(db: Session, import_id: int, e: Exception) -> None:
+    db.rollback()
+    imp = db.get(Import, import_id)
+    # With every page already read, keep the text so Retry only repeats the later steps.
+    all_read = bool(imp.pages) and all(p.ocr_status == "done" for p in imp.pages)
+    imp.status, imp.error = ("review_ocr" if all_read else "failed"), str(e)
+    db.commit()
+
+
 def run_import(vault: Vault, llm: LLM, import_id: int) -> None:
-    with vault.session() as db:
-        imp = db.get(Import, import_id)
-        try:
-            imp.status = "rendering"
-            db.commit()
-            out = vault.abs(imp.folder)
-            for i, path in enumerate(render_pdf(vault.abs(imp.pdf_path), out, settings.render_dpi), start=1):
-                imp.pages.append(Page(page_no=i, image_path=vault.rel(path)))
-            imp.status = "ocr"
-            db.commit()
-            ocr_pages(db, vault, llm, imp)
-            if any(p.ocr_status == "failed" for p in imp.pages):
-                imp.status = "review_ocr"  # user retries failed pages
-                db.commit()
-                return
-            segment_import(db, vault, llm, imp)
-        except Exception as e:
-            log.exception("Import %s failed", import_id)
-            db.rollback()
+    key = (str(vault.root), import_id)
+    RUNNING.add(key)
+    try:
+        with vault.session() as db:
             imp = db.get(Import, import_id)
-            imp.status, imp.error = "failed", str(e)
-            db.commit()
+            try:
+                imp.status = "rendering"
+                db.commit()
+                out = vault.abs(imp.folder)
+                for i, path in enumerate(render_pdf(vault.abs(imp.pdf_path), out, settings.render_dpi), start=1):
+                    imp.pages.append(Page(page_no=i, image_path=vault.rel(path)))
+                db.commit()
+                _process(db, vault, llm, imp, only_failed=False)
+            except Exception as e:
+                log.exception("Import %s failed", import_id)
+                _fail(db, import_id, e)
+    finally:
+        RUNNING.discard(key)
 
 
 def retry_failed(vault: Vault, llm: LLM, import_id: int) -> None:
-    with vault.session() as db:
-        imp = db.get(Import, import_id)
-        try:
-            imp.status = "ocr"
-            db.commit()
-            ocr_pages(db, vault, llm, imp, only_failed=True)
-            if any(p.ocr_status == "failed" for p in imp.pages):
-                imp.status = "review_ocr"
-                db.commit()
-                return
-            segment_import(db, vault, llm, imp)
-        except Exception as e:
-            db.rollback()
+    key = (str(vault.root), import_id)
+    RUNNING.add(key)
+    try:
+        with vault.session() as db:
             imp = db.get(Import, import_id)
-            imp.status, imp.error = "failed", str(e)
-            db.commit()
+            try:
+                _process(db, vault, llm, imp, only_failed=True)
+            except Exception as e:
+                log.exception("Retry of import %s failed", import_id)
+                _fail(db, import_id, e)
+    finally:
+        RUNNING.discard(key)

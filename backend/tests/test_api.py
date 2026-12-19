@@ -221,3 +221,72 @@ def test_export_formats_and_range(ctx):
 
     assert client.get("/api/export", params={"format": "pdf", "from_": "2030-01-01"}).status_code == 422
     assert client.get("/api/export", params={"format": "pdf", "from_": "bad"}).status_code == 422
+
+
+def long_pdf(pages: int) -> bytes:
+    doc = fitz.open()
+    for i in range(pages):
+        doc.new_page().insert_text((72, 72), f"page {i + 1}")
+    return doc.tobytes()
+
+
+def test_long_pdf_saves_ocr_progress_page_by_page(ctx, monkeypatch):
+    client, vault, llm = ctx
+    monkeypatch.setattr(settings, "ocr_concurrency", 1)
+    seen = []
+
+    def ocr(png):
+        from app.models import Page
+
+        import time
+
+        time.sleep(0.02)  # let the main thread save the previous page
+        with vault.session() as db:
+            seen.append(db.query(Page).filter_by(ocr_status="done").count())
+        return "March 5\nhello"
+
+    llm.ocr_page = ocr
+    r = client.post("/api/imports", files={"file": ("long.pdf", long_pdf(40), "application/pdf")}, data={"year_hint": "2024"})
+    iid = r.json()["id"]
+    job = client.get(f"/api/imports/{iid}").json()
+    assert job["status"] == "review" and len(job["pages"]) == 40
+    assert seen == sorted(seen) and seen[-1] >= 35  # results were saved while later pages were still being read
+
+
+def test_segmentation_failure_keeps_pages_and_retry_resumes(ctx):
+    client, _, llm = ctx
+    good = llm.chat_json
+
+    def boom(system, user):
+        raise RuntimeError("model unavailable")
+
+    llm.chat_json = boom
+    iid = upload(client)
+    job = client.get(f"/api/imports/{iid}").json()
+    assert job["status"] == "review_ocr" and "model unavailable" in job["error"]
+    assert all(p["ocr_status"] == "done" for p in job["pages"])
+
+    llm.chat_json = good
+    client.post(f"/api/imports/{iid}/retry")
+    job = client.get(f"/api/imports/{iid}").json()
+    assert job["status"] == "review" and job["error"] is None
+
+
+def test_import_interrupted_by_restart_becomes_retryable(ctx):
+    from app.models import Import, Page
+
+    client, vault, _ = ctx
+    with vault.session() as db:
+        reading = Import(filename="a.pdf", year_hint=2024, status="ocr")
+        reading.pages = [Page(page_no=1, image_path="x", ocr_status="done"), Page(page_no=2, image_path="y", ocr_status="pending")]
+        rendering = Import(filename="b.pdf", year_hint=2024, status="rendering")
+        db.add_all([reading, rendering])
+        db.commit()
+        ids = (reading.id, rendering.id)
+    vault.close()
+
+    reopened = Vault(vault.root)
+    with reopened.session() as db:
+        a, b = (db.get(Import, i) for i in ids)
+        assert a.status == "review_ocr" and [p.ocr_status for p in a.pages] == ["done", "failed"]
+        assert b.status == "failed" and "upload" in b.error

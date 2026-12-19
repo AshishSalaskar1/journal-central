@@ -51,6 +51,8 @@ export default function ScanView({ entry }: { entry: Entry }) {
             <img
               key={url}
               src={url}
+              loading="lazy"
+              decoding="async"
               alt={`Scan of page ${page}`}
               className={loadedSrc === url ? 'ready' : ''}
               onLoad={() => setLoadedSrc(url)}

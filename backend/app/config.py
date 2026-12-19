@@ -16,7 +16,7 @@ class Settings(BaseSettings):
 
     render_dpi: int = 200
     ocr_concurrency: int = 4
-    segment_window_pages: int = 15
+    segment_window_pages: int = 10
 
     # Where the app remembers which vault is open. Never holds journal data.
     config_dir: Path = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "journal-central"

@@ -133,7 +133,7 @@ Settings come from `.env` in the repository root or from environment variables.
 | `AZURE_SEGMENT_DEPLOYMENT` | `gpt-4o` | Deployment that splits days and formats entries, with JSON output |
 | `RENDER_DPI`               | `200`    | Resolution used to render PDF pages                               |
 | `OCR_CONCURRENCY`          | `4`      | Pages read in parallel                                            |
-| `SEGMENT_WINDOW_PAGES`     | `15`     | Pages sent per request when splitting days                        |
+| `SEGMENT_WINDOW_PAGES`     | `10`     | Pages sent per request when splitting days                        |
 
 The `.env` file is ignored by git. Keep your key out of the repository.
 
@@ -151,6 +151,12 @@ PDF  ->  render pages  ->  read handwriting  ->  split into days  ->  format as 
 5. You review the drafts, fix dates, resolve clashes, and save.
 
 If a step fails, the import keeps what it has. Pages that could not be read can be retried without redoing the rest.
+
+### Long PDFs
+
+Page images are read in parallel and each page is saved the moment it finishes, so the progress bar moves page by page. Splitting into days works in overlapping windows of 10 pages, so a 30 or 100 page PDF never goes to the model in one request. If the app stops mid-import, the import reappears with a **Retry** button and continues from the pages already read.
+
+Expect roughly 20 to 60 seconds per page for a large vision model, divided by `OCR_CONCURRENCY`. Lower `RENDER_DPI` or raise `OCR_CONCURRENCY` if your Azure quota allows it.
 
 ## The vault format
 
