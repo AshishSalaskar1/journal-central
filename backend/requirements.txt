@@ -1,0 +1,11 @@
+fastapi
+uvicorn[standard]
+sqlalchemy
+pydantic-settings
+pymupdf
+openai
+python-multipart
+pytest
+httpx
+pyyaml
+markdown

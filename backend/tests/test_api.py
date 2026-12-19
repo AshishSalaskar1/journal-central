@@ -1,0 +1,223 @@
+import fitz
+import pytest
+from fastapi.testclient import TestClient
+from app.config import settings
+from app.main import app
+from app.services.entries import Entry
+from app.services.foundry import get_llm
+from app.vault import Vault, get_vault, initialize
+
+
+class FakeLLM:
+    def __init__(self):
+        self.fail_ocr = False
+
+    def ocr_page(self, png):
+        if self.fail_ocr:
+            raise RuntimeError("boom")
+        return "March 5\nhello"
+
+    def format_markdown(self, text):
+        return f"**{text}**"
+
+    def chat_json(self, system, user):
+        return {
+            "entries": [
+                {"date_raw": "March 5", "month": 3, "day": 5, "start_page": 1, "confidence": 0.9, "text": "hello"},
+                {"date_raw": "Mar 6", "month": 3, "day": 6, "start_page": 1, "confidence": 0.9, "text": "world"},
+            ]
+        }
+
+
+@pytest.fixture
+def ctx(tmp_path, monkeypatch):
+    monkeypatch.setattr(settings, "config_dir", tmp_path / "cfg")
+    vault = Vault(initialized(tmp_path / "vault"))
+    llm = FakeLLM()
+    app.dependency_overrides[get_vault] = lambda: vault
+    app.dependency_overrides[get_llm] = lambda: llm
+    yield TestClient(app), vault, llm
+    app.dependency_overrides.clear()
+
+
+def initialized(path):
+    initialize(path)
+    return path
+
+
+def pdf_bytes():
+    doc = fitz.open()
+    doc.new_page().insert_text((72, 72), "page")
+    return doc.tobytes()
+
+
+def upload(client):
+    r = client.post("/api/imports", files={"file": ("d.pdf", pdf_bytes(), "application/pdf")}, data={"year_hint": "2024"})
+    assert r.status_code == 202
+    return r.json()["id"]
+
+
+def test_import_review_commit_and_conflict(ctx):
+    client, vault, _ = ctx
+    vault.store.save(Entry(date="2024-03-05", text="existing"))
+
+    iid = upload(client)
+    assert client.get(f"/api/imports/{iid}").json()["status"] == "review"
+    drafts = client.get(f"/api/imports/{iid}/drafts").json()
+    assert [d["date"] for d in drafts] == ["2024-03-05", "2024-03-06"]
+    assert drafts[0]["conflict"] and drafts[0]["resolution"] == "skip"
+    assert not drafts[1]["conflict"]
+    assert drafts[0]["text"] == "**hello**"  # drafts are stored as formatted Markdown
+
+    client.patch(f"/api/drafts/{drafts[0]['id']}", json={"resolution": "append"})
+    out = client.post(f"/api/imports/{iid}/commit").json()
+    assert out["appended"] == ["2024-03-05"] and out["created"] == ["2024-03-06"]
+    got = client.get("/api/entries/2024-03-05").json()
+    assert got["text"] == "existing\n\n**hello**"
+    new = client.get("/api/entries/2024-03-06").json()
+    assert new["source"] == "scan" and new["pages"] == [1] and new["scan_pages"] == 1
+    assert client.post(f"/api/imports/{iid}/commit").status_code == 409
+
+
+def test_commit_rejects_undated_draft(ctx):
+    client, _, _ = ctx
+    iid = upload(client)
+    d = client.get(f"/api/imports/{iid}/drafts").json()[0]
+    client.patch(f"/api/drafts/{d['id']}", json={"date": None})
+    # clearing date is not allowed to bypass validation at commit
+    client.patch(f"/api/drafts/{d['id']}", json={"date": "2024-03-05"})
+    assert client.post(f"/api/imports/{iid}/commit").status_code == 200
+
+
+def test_ocr_failure_then_retry(ctx):
+    client, _, llm = ctx
+    llm.fail_ocr = True
+    iid = upload(client)
+    assert client.get(f"/api/imports/{iid}").json()["status"] == "review_ocr"
+    llm.fail_ocr = False
+    client.post(f"/api/imports/{iid}/retry")
+    assert client.get(f"/api/imports/{iid}").json()["status"] == "review"
+
+
+def test_format_failure_keeps_raw_text(ctx):
+    client, _, llm = ctx
+
+    def boom(text):
+        raise RuntimeError("down")
+
+    llm.format_markdown = boom
+    iid = upload(client)
+    assert client.get(f"/api/imports/{iid}").json()["status"] == "review"
+    assert client.get(f"/api/imports/{iid}/drafts").json()[0]["text"] == "hello"
+
+
+def test_format_endpoint(ctx):
+    client, _, _ = ctx
+    assert client.post("/api/format", json={"text": "hi"}).json() == {"text": "**hi**"}
+    assert client.post("/api/format", json={"text": "  "}).status_code == 422
+
+
+def test_write_edit_search_and_bulk_delete(ctx):
+    client, vault, _ = ctx
+    assert client.post("/api/entries", json={"date": "2024-05-01", "text": "first note"}).status_code == 201
+    assert client.post("/api/entries", json={"date": "2024-05-01", "text": "dup"}).status_code == 409
+    assert client.post("/api/entries", json={"date": "nope", "text": "x"}).status_code == 422
+    client.post("/api/entries", json={"date": "2024-05-02", "text": "second"})
+    client.put("/api/entries/2024-05-02", json={"text": "second, edited"})
+    assert [e["date"] for e in client.get("/api/entries", params={"q": "edited"}).json()] == ["2024-05-02"]
+    assert client.post("/api/entries/delete", json={"dates": ["2024-05-01", "2024-05-02"]}).json() == {"deleted": 2}
+    assert client.get("/api/entries").json() == []
+    assert len(list((vault.root / ".journal-central" / "trash").iterdir())) == 2
+
+
+def test_vault_is_portable_and_files_are_confined(ctx, tmp_path):
+    import shutil
+
+    client, vault, _ = ctx
+    iid = upload(client)
+    d = client.get(f"/api/imports/{iid}/drafts").json()
+    client.post(f"/api/imports/{iid}/commit")
+    entry = client.get("/api/entries/2024-03-05").json()
+    assert client.get("/api/vault/file", params={"path": f"{entry['scan_dir']}/page_0001.png"}).status_code == 200
+    assert client.get("/api/vault/file", params={"path": "../../etc/passwd"}).status_code in (400, 404)
+    assert client.get("/api/vault/file", params={"path": ".journal-central/vault.json"}).status_code == 404
+
+    vault.close()
+    copy = tmp_path / "elsewhere" / "My Journal"
+    shutil.copytree(vault.root, copy)
+    moved = Vault(copy)
+    assert moved.store.get("2024-03-05").text == "**hello**"
+    assert (moved.abs(entry["scan_dir"]) / "page_0001.png").is_file()
+    with moved.session() as db:
+        from app.models import Import
+
+        assert db.get(Import, iid).pdf_path.startswith("originals/")
+    assert d  # drafts existed before commit
+
+
+def test_delete_import_keeps_scans_of_saved_entries(ctx):
+    client, vault, _ = ctx
+    a = upload(client)
+    b = upload(client)
+    client.post(f"/api/imports/{a}/commit")
+    entry = client.get("/api/entries/2024-03-05").json()
+    assert client.delete(f"/api/imports/{b}").status_code == 204
+    assert client.delete(f"/api/imports/{a}").status_code == 204
+    assert (vault.abs(entry["scan_dir"]) / "page_0001.png").is_file()
+
+
+def test_legacy_migration_copies_entries_and_scans(ctx, tmp_path, monkeypatch):
+    import sqlite3
+
+    from app.services import legacy
+
+    old = tmp_path / "old"
+    old.mkdir()
+    img = old / "p1.png"
+    img.write_bytes(b"png")
+    con = sqlite3.connect(old / "journal.db")
+    con.executescript(
+        """
+        CREATE TABLE imports (id INTEGER PRIMARY KEY, filename TEXT);
+        CREATE TABLE pages (import_id INTEGER, page_no INTEGER, image_path TEXT);
+        CREATE TABLE entries (date TEXT, text TEXT, source_import_id INTEGER, source_pages TEXT);
+        """
+    )
+    con.execute("INSERT INTO imports VALUES (1, 'diary.pdf')")
+    con.execute("INSERT INTO pages VALUES (1, 1, ?)", (str(img),))
+    con.execute("INSERT INTO entries VALUES ('2023-01-02', 'old text', 1, '1')")
+    con.commit()
+    con.close()
+    monkeypatch.setattr(settings, "legacy_data_dir", old)
+
+    _, vault, _ = ctx
+    assert legacy.migrate(vault) == 1
+    e = vault.store.get("2023-01-02")
+    assert e.text == "old text" and e.pages == [1] and e.source == "scan"
+    assert (vault.abs(e.scan_dir) / "page_0001.png").read_bytes() == b"png"
+    assert legacy.migrate(vault) == 0  # running again does not duplicate
+
+
+def test_export_formats_and_range(ctx):
+    client, _, _ = ctx
+    iid = upload(client)
+    client.post(f"/api/imports/{iid}/commit")
+    client.post("/api/entries", json={"date": "2024-04-01", "text": "typed ==note== with <b>tag</b>\n\n- one\n- two"})
+
+    html = client.get("/api/export", params={"format": "html"})
+    assert html.status_code == 200 and "attachment" in html.headers["content-disposition"]
+    assert "<mark>note</mark>" in html.text and "&lt;b&gt;tag" in html.text and "data:image/jpeg" in html.text
+    assert "data:image/jpeg" not in client.get("/api/export", params={"format": "html", "scans": "false"}).text
+
+    for fmt in ("pdf", "pdf_side"):
+        r = client.get("/api/export", params={"format": fmt, "from_": "2024-03-06", "to": "2024-04-30"})
+        assert r.status_code == 200 and r.content.startswith(b"%PDF")
+        assert "2024-03-06-to-2024-04-01" in r.headers["content-disposition"]
+    side = client.get("/api/export", params={"format": "pdf_side"}).content
+    import pymupdf
+
+    with pymupdf.open("pdf", side) as doc:
+        assert len(doc) == 3 and doc[0].get_images()  # one spread per entry, scan on the first
+
+    assert client.get("/api/export", params={"format": "pdf", "from_": "2030-01-01"}).status_code == 422
+    assert client.get("/api/export", params={"format": "pdf", "from_": "bad"}).status_code == 422

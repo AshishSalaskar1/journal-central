@@ -1,0 +1,31 @@
+# Secrets and local configuration
+.env
+.env.*
+!.env.example
+
+# Personal data: scanned diaries, the old pre-vault database, and any vault you create inside the repo
+samples/
+data/
+*.db
+*.db-shm
+*.db-wal
+.journal-central/trash/
+
+# Agent and tooling scratch
+.copilot-tracking/
+
+# Python
+backend/.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Node
+node_modules/
+frontend/dist/
+
+# OS and editors
+.DS_Store
+.idea/
+.vscode/*
+!.vscode/extensions.json
