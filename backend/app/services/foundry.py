@@ -27,11 +27,21 @@ FORMAT_PROMPT = """Reformat this diary entry as clean Markdown. Never change, ad
 - Do not add headings, commentary, code fences or a date line.
 Output only the Markdown."""
 
+TRANSCRIPT_PROMPT = """You are given the raw speech-to-text output of a personal voice note. Turn it into a clean, readable Markdown transcript.
+- Keep the speaker's own words and meaning. Do not summarize, add, or invent anything.
+- Fix punctuation and capitalization, and remove filler sounds (um, uh) and accidental repeats.
+- Split it into short paragraphs at natural topic changes. Use a bullet list only where the speaker clearly lists items.
+- If several speakers are obvious, start each turn with **Speaker 1:**, **Speaker 2:** and so on. Otherwise write no speaker labels.
+- Use [?] for words that look garbled. Do not add headings, commentary, code fences or a title.
+Output only the Markdown."""
+
 
 class LLM(Protocol):
     def ocr_page(self, png: bytes) -> str: ...
 
     def format_markdown(self, text: str) -> str: ...
+
+    def format_transcript(self, text: str) -> str: ...
 
     def chat_json(self, system: str, user: str) -> dict: ...
 
@@ -76,6 +86,16 @@ class FoundryLLM:
         )
         out = (resp.choices[0].message.content or "").strip()
         return out or text
+
+    def format_transcript(self, text: str) -> str:
+        resp = self.client.chat.completions.create(
+            model=settings.azure_segment_deployment,
+            messages=[{"role": "system", "content": TRANSCRIPT_PROMPT}, {"role": "user", "content": text}],
+        )
+        out = (resp.choices[0].message.content or "").strip()
+        if not out:
+            raise RuntimeError("The model returned an empty transcript")
+        return out
 
     def chat_json(self, system: str, user: str) -> dict:
         resp = self.client.chat.completions.create(

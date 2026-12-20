@@ -1,21 +1,26 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
-import { api, ApiError, type Entry } from './api'
+import { api, ApiError, type Entry, type Recording } from './api'
 import type { Route } from './App'
 import Md from './Markdown'
 import ExportDialog from './ExportDialog'
 import MarkdownEditor from './MarkdownEditor'
+import RecordingUploader from './RecordingUploader'
 import ScanView from './ScanView'
+import VoiceNote from './VoiceNote'
 import { Icon, useUI } from './ui'
 
 const parse = (d: string) => new Date(`${d}T00:00`)
 const wordCount = (s: string) => (s.trim() ? s.trim().split(/\s+/).length : 0)
 const today = () => new Date().toLocaleDateString('sv-SE')
+interface Day { date: string; entry?: Entry; notes: Recording[] }
 const longDate = (d: string) => parse(d).toLocaleDateString(undefined, { month: 'long', day: 'numeric' })
 
 export default function Journal({ go, calendarSlot }: { go: (r: Route) => void; calendarSlot: HTMLElement | null }) {
   const { toast, confirm } = useUI()
   const [entries, setEntries] = useState<Entry[]>([])
+  const [recordings, setRecordings] = useState<Recording[]>([])
+  const [attaching, setAttaching] = useState<string | null>(null)
   const [loaded, setLoaded] = useState(false)
   const [q, setQ] = useState('')
   const [editing, setEditing] = useState<string | null>(null)
@@ -32,7 +37,9 @@ export default function Journal({ go, calendarSlot }: { go: (r: Route) => void; 
 
   async function load(query = q) {
     try {
-      setEntries(await api.entries(query))
+      const [e, r] = await Promise.all([api.entries(query), api.recordings(query)])
+      setEntries(e)
+      setRecordings(r)
     } catch (e) {
       toast((e as Error).message, 'error')
     } finally {
@@ -63,15 +70,20 @@ export default function Journal({ go, calendarSlot }: { go: (r: Route) => void; 
   }, [])
 
   const months = useMemo(() => {
-    const sorted = [...entries].sort((a, b) => b.date.localeCompare(a.date))
-    const groups: { key: string; items: Entry[] }[] = []
-    for (const e of sorted) {
-      const k = e.date.slice(0, 7)
-      if (groups.at(-1)?.key === k) groups.at(-1)!.items.push(e)
-      else groups.push({ key: k, items: [e] })
+    const byDate = new Map<string, Day>()
+    const day = (date: string) => byDate.get(date) ?? byDate.set(date, { date, notes: [] }).get(date)!
+    for (const e of entries) day(e.date).entry = e
+    for (const r of recordings) day(r.date).notes.push(r)
+    const sorted = [...byDate.values()].sort((a, b) => b.date.localeCompare(a.date))
+    const groups: { key: string; items: Day[] }[] = []
+    for (const d of sorted) {
+      const k = d.date.slice(0, 7)
+      if (groups.at(-1)?.key === k) groups.at(-1)!.items.push(d)
+      else groups.push({ key: k, items: [d] })
     }
     return groups
-  }, [entries])
+  }, [entries, recordings])
+  const dayCount = months.reduce((n, m) => n + m.items.length, 0)
 
   const minCalendarMonth = months.at(-1)?.key
   const maxCalendarMonth = months[0]?.key
@@ -85,8 +97,8 @@ export default function Journal({ go, calendarSlot }: { go: (r: Route) => void; 
   const [calendarYear, calendarMonthNumber] = visibleCalendarMonth.split('-').map(Number)
   const firstWeekday = new Date(calendarYear, calendarMonthNumber - 1, 1).getDay()
   const daysInCalendarMonth = new Date(calendarYear, calendarMonthNumber, 0).getDate()
-  const calendarEntryDates = new Set(entries.map((entry) => entry.date))
-  const calendarEntryCount = entries.filter((entry) => entry.date.startsWith(visibleCalendarMonth)).length
+  const calendarEntryDates = new Set([...entries.map((e) => e.date), ...recordings.map((r) => r.date)])
+  const calendarEntryCount = [...calendarEntryDates].filter((d) => d.startsWith(visibleCalendarMonth)).length
 
   function moveCalendarMonth(amount: number) {
     const date = parse(`${visibleCalendarMonth}-01`)
@@ -177,9 +189,9 @@ export default function Journal({ go, calendarSlot }: { go: (r: Route) => void; 
           <h1>Journal</h1>
           {loaded && (
             <p className="muted">
-              {q.trim()
-                ? `${entries.length} ${entries.length === 1 ? 'entry matches' : 'entries match'}`
-                : `${entries.length} ${entries.length === 1 ? 'entry' : 'entries'}`}
+              {`${entries.length} ${entries.length === 1 ? 'entry' : 'entries'}`}
+              {recordings.length > 0 && `, ${recordings.length} voice ${recordings.length === 1 ? 'note' : 'notes'}`}
+              {q.trim() && ' match'}
             </p>
           )}
         </div>
@@ -205,6 +217,9 @@ export default function Journal({ go, calendarSlot }: { go: (r: Route) => void; 
           <button className="btn" onClick={() => setExporting(true)}>
             <Icon name="download" size={16} /> Export
           </button>
+          <button className="btn" onClick={() => setAttaching(today())} disabled={!!attaching}>
+            <Icon name="mic" size={16} /> Voice note
+          </button>
           <button className="btn btn-primary" onClick={() => setCreating({ date: today(), text: '' })} disabled={!!creating}>
             <Icon name="plus" size={16} /> New entry
           </button>
@@ -222,6 +237,19 @@ export default function Journal({ go, calendarSlot }: { go: (r: Route) => void; 
       </header>
 
       {exporting && <ExportDialog onClose={() => setExporting(false)} />}
+
+      {attaching && (
+        <section className="composer" aria-label="New voice note">
+          <RecordingUploader
+            initialDate={attaching}
+            onCancel={() => setAttaching(null)}
+            onDone={(date) => {
+              setAttaching(null)
+              load().then(() => setTimeout(() => jumpToEntry(date), 50))
+            }}
+          />
+        </section>
+      )}
 
       {creating && (
         <section className="composer" aria-label="New entry">
@@ -257,14 +285,14 @@ export default function Journal({ go, calendarSlot }: { go: (r: Route) => void; 
         </section>
       )}
 
-      {calendarSlot && loaded && entries.length > 0 && createPortal(
+      {calendarSlot && loaded && dayCount > 0 && createPortal(
         <section className="calendar" aria-label="Journal calendar">
           <div className="calendar-head">
             <div>
               <h2 className="calendar-title">
                 {parse(`${visibleCalendarMonth}-01`).toLocaleDateString(undefined, { month: 'long', year: 'numeric' })}
               </h2>
-              <p className="calendar-hint">Select a marked day to jump to its entry.</p>
+              <p className="calendar-hint">Select a marked day to jump to it.</p>
             </div>
             <div className="calendar-nav">
               <button
@@ -310,7 +338,7 @@ export default function Journal({ go, calendarSlot }: { go: (r: Route) => void; 
               )
             })}
           </div>
-          <p className="calendar-count">{calendarEntryCount} {calendarEntryCount === 1 ? 'entry' : 'entries'} this month</p>
+          <p className="calendar-count">{calendarEntryCount} {calendarEntryCount === 1 ? 'day' : 'days'} with entries this month</p>
         </section>,
         calendarSlot,
       )}
@@ -328,7 +356,7 @@ export default function Journal({ go, calendarSlot }: { go: (r: Route) => void; 
         </div>
       )}
 
-      {loaded && entries.length === 0 && !creating && (
+      {loaded && dayCount === 0 && !creating && !attaching && (
         <div className="empty">
           <div className="empty-sheet" aria-hidden="true" />
           {q.trim() ? (
@@ -361,73 +389,103 @@ export default function Journal({ go, calendarSlot }: { go: (r: Route) => void; 
               {parse(`${m.key}-01`).toLocaleDateString(undefined, { month: 'long' })}
               <span>{m.key.slice(0, 4)}</span>
             </h2>
-            {m.items.map((e) => {
+            {m.items.map(({ date, entry: e, notes }) => {
               const i = index++
-              const isEditing = editing === e.date
-              const isPicked = picked.has(e.date)
-              const d = parse(e.date)
+              const isEditing = !!e && editing === date
+              const isPicked = picked.has(date)
+              const d = parse(date)
               return (
                 <article
-                  id={`entry-${e.date}`}
+                  id={`entry-${date}`}
                   tabIndex={-1}
-                  aria-label={`Journal entry for ${e.date}`}
-                  className={`entry ${original ? 'split' : ''} ${isPicked ? 'picked' : ''} ${calendarSelection === e.date ? 'calendar-selected' : ''}`}
-                  key={e.date}
+                  aria-label={`Journal day ${date}`}
+                  className={`entry ${original && e ? 'split' : ''} ${isPicked ? 'picked' : ''} ${calendarSelection === date ? 'calendar-selected' : ''}`}
+                  key={date}
                   style={{ ['--i' as string]: Math.min(i, 8) }}
                 >
                   <div className="gutter">
-                    {selecting && (
-                      <input type="checkbox" className="pick" checked={isPicked} aria-label={`Select entry for ${e.date}`} onChange={() => toggle(e.date)} />
+                    {selecting && e && (
+                      <input type="checkbox" className="pick" checked={isPicked} aria-label={`Select entry for ${date}`} onChange={() => toggle(date)} />
                     )}
-                    <time dateTime={e.date}>
+                    <time dateTime={date}>
                       <span className="day">{d.getDate()}</span>
                       <span className="dow">{d.toLocaleDateString(undefined, { weekday: 'short' })}</span>
                     </time>
-                    {e.source === 'scan' && e.pages[0] && <span className="src">page {e.pages[0]}</span>}
-                    {e.source === 'manual' && <span className="src">written</span>}
+                    {e?.source === 'scan' && e.pages[0] && <span className="src">page {e.pages[0]}</span>}
+                    {e?.source === 'manual' && <span className="src">written</span>}
+                    {!e && <span className="src">voice only</span>}
                   </div>
-                  {original && <ScanView entry={e} />}
-                  {isEditing ? (
-                    <MarkdownEditor
-                      autoFocus
-                      value={draft}
-                      label={`Edit entry for ${e.date}`}
-                      onChange={setDraft}
-                      onSubmit={() => save(e.date)}
-                      onCancel={() => setEditing(null)}
-                      footer={
-                        <div className="sheet-bar">
-                          <span className="muted">{wordCount(draft)} words</span>
-                          <span className="spacer" />
-                          <button className="btn btn-quiet" onClick={() => setEditing(null)}>Cancel</button>
-                          <button className="btn btn-primary" disabled={saving || draft === e.text} onClick={() => save(e.date)}>
-                            {saving ? 'Saving…' : 'Save changes'}
+                  {original && e && <ScanView entry={e} />}
+                  <div className="day-body">
+                    {e && isEditing ? (
+                      <MarkdownEditor
+                        autoFocus
+                        value={draft}
+                        label={`Edit entry for ${date}`}
+                        onChange={setDraft}
+                        onSubmit={() => save(date)}
+                        onCancel={() => setEditing(null)}
+                        footer={
+                          <div className="sheet-bar">
+                            <span className="muted">{wordCount(draft)} words</span>
+                            <span className="spacer" />
+                            <button className="btn btn-quiet" onClick={() => setEditing(null)}>Cancel</button>
+                            <button className="btn btn-primary" disabled={saving || draft === e.text} onClick={() => save(date)}>
+                              {saving ? 'Saving…' : 'Save changes'}
+                            </button>
+                          </div>
+                        }
+                      />
+                    ) : e ? (
+                      <div className="sheet" onClick={selecting ? () => toggle(date) : undefined}>
+                        <Md text={e.text} q={q} className="ink" />
+                        {!selecting && (
+                          <div className="sheet-actions">
+                            <button
+                              className="icon-btn"
+                              aria-label={`Edit entry for ${date}`}
+                              onClick={() => {
+                                setEditing(date)
+                                setDraft(e.text)
+                              }}
+                            >
+                              <Icon name="edit" size={16} />
+                            </button>
+                            <button className="icon-btn danger" aria-label={`Delete entry for ${date}`} onClick={() => removeMany([date])}>
+                              <Icon name="trash" size={16} />
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    ) : null}
+                    {notes.length > 0 && (
+                      <div className="voice-list">
+                        {notes.map((r) => (
+                          <VoiceNote
+                            key={r.id}
+                            rec={r}
+                            q={q}
+                            onChange={(next) => setRecordings((all) => all.map((x) => (x.id === next.id ? next : x)))}
+                            onRemoved={() => setRecordings((all) => all.filter((x) => x.id !== r.id))}
+                          />
+                        ))}
+                      </div>
+                    )}
+                    {!selecting && (!e || notes.length === 0) && !isEditing && (
+                      <div className="day-add">
+                        {!e && (
+                          <button className="btn btn-quiet btn-sm" onClick={() => { setCreating({ date, text: '' }); scrollTo({ top: 0, behavior: 'smooth' }) }}>
+                            <Icon name="pen" size={14} /> Write an entry for this day
                           </button>
-                        </div>
-                      }
-                    />
-                  ) : (
-                    <div className="sheet" onClick={selecting ? () => toggle(e.date) : undefined}>
-                      <Md text={e.text} q={q} className="ink" />
-                      {!selecting && (
-                        <div className="sheet-actions">
-                          <button
-                            className="icon-btn"
-                            aria-label={`Edit entry for ${e.date}`}
-                            onClick={() => {
-                              setEditing(e.date)
-                              setDraft(e.text)
-                            }}
-                          >
-                            <Icon name="edit" size={16} />
+                        )}
+                        {notes.length === 0 && (
+                          <button className="btn btn-quiet btn-sm" onClick={() => { setAttaching(date); scrollTo({ top: 0, behavior: 'smooth' }) }}>
+                            <Icon name="mic" size={14} /> Add a voice note
                           </button>
-                          <button className="icon-btn danger" aria-label={`Delete entry for ${e.date}`} onClick={() => removeMany([e.date])}>
-                            <Icon name="trash" size={16} />
-                          </button>
-                        </div>
-                      )}
-                    </div>
-                  )}
+                        )}
+                      </div>
+                    )}
+                  </div>
                 </article>
               )
             })}

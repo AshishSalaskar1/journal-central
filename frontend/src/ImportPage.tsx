@@ -1,6 +1,7 @@
 import { useRef, useState } from 'react'
 import { api, type ImportJob } from './api'
 import type { Route } from './App'
+import RecordingUploader from './RecordingUploader'
 import Review from './Review'
 import { Icon, useUI } from './ui'
 import { ACTIVE, type useImports } from './useImports'
@@ -167,6 +168,7 @@ export default function ImportPage({ imports, go }: { imports: ReturnType<typeof
   const [year, setYear] = useState(new Date().getFullYear())
   const [busy, setBusy] = useState(false)
   const [openId, setOpenId] = useState<number | null>(null)
+  const [kind, setKind] = useState<'pdf' | 'voice'>('pdf')
   const { jobs, loaded, refresh } = imports
 
   async function onFile(file?: File) {
@@ -208,10 +210,18 @@ export default function ImportPage({ imports, go }: { imports: ReturnType<typeof
       <header className="page-head">
         <div>
           <h1>Import</h1>
-          <p className="muted">Turn scanned diary pages into dated journal entries.</p>
+          <p className="muted">{kind === 'pdf' ? 'Turn scanned diary pages into dated journal entries.' : 'Attach a voice recording to a day in your journal.'}</p>
+        </div>
+        <div className="tabs" role="group" aria-label="What to import">
+          <button className={kind === 'pdf' ? 'on' : ''} aria-pressed={kind === 'pdf'} onClick={() => setKind('pdf')}>Scanned PDF</button>
+          <button className={kind === 'voice' ? 'on' : ''} aria-pressed={kind === 'voice'} onClick={() => setKind('voice')}>Voice note</button>
         </div>
       </header>
-      <Dropzone year={year} setYear={setYear} onFile={onFile} busy={busy} />
+      {kind === 'pdf' ? (
+        <Dropzone year={year} setYear={setYear} onFile={onFile} busy={busy} />
+      ) : (
+        <RecordingUploader onDone={() => go('journal')} />
+      )}
 
       <h2 className="section-title">
         Your imports

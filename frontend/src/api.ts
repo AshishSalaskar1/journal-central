@@ -11,6 +11,18 @@ export interface Entry {
   pages: number[]
   updated_at: string | null
 }
+export interface Recording {
+  id: string
+  date: string
+  title: string
+  filename: string
+  content_type: string
+  size: number
+  created: string
+  transcript: string | null
+  has_raw: boolean
+  transcript_source: 'ai' | 'upload' | null
+}
 export interface RecentVault { path: string; name: string; exists: boolean }
 export interface VaultInfo { open: boolean; path: string | null; name: string | null; entries: number; recent: RecentVault[]; legacy_available: boolean; home: string }
 export interface DirList { path: string; parent: string | null; is_vault: boolean; dirs: { name: string; path: string; is_vault: boolean }[] }
@@ -82,5 +94,23 @@ export const api = {
     const name = /filename="([^"]+)"/.exec(r.headers.get('Content-Disposition') ?? '')?.[1] ?? 'journal'
     return { blob: await r.blob(), name }
   },
+  recordings: (q = '') => req<Recording[]>(`/recordings${q ? `?q=${encodeURIComponent(q)}` : ''}`),
+  uploadRecording: (file: File, date: string, title: string, transcript?: File | null) => {
+    const fd = new FormData()
+    fd.append('file', file)
+    fd.append('date', date)
+    if (title.trim()) fd.append('title', title.trim())
+    if (transcript) fd.append('transcript', transcript)
+    return req<Recording>('/recordings', { method: 'POST', body: fd })
+  },
+  deleteRecording: (id: string) => req<void>(`/recordings/${id}`, { method: 'DELETE' }),
+  recordingAudio: (id: string, download = false) => `/api/recordings/${id}/audio${download ? '?download=true' : ''}`,
+  uploadTranscript: (id: string, file: File) => {
+    const fd = new FormData()
+    fd.append('file', file)
+    return req<Recording>(`/recordings/${id}/transcript/upload`, { method: 'POST', body: fd })
+  },
+  makeTranscript: (id: string) => req<Recording>(`/recordings/${id}/transcript`, { method: 'POST' }),
+  deleteTranscript: (id: string) => req<Recording>(`/recordings/${id}/transcript`, { method: 'DELETE' }),
   pageImage: (pageId: number) => `/api/pages/${pageId}/image`,
 }

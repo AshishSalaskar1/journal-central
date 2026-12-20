@@ -15,12 +15,13 @@ from sqlalchemy.orm import Session, sessionmaker
 from .config import settings
 from .db import init_db, make_engine
 from .services.entries import EntryStore
+from .services.recordings import RecordingStore
 
 META = ".journal-central"
 # (vault root, import id) of imports being processed right now in this server
 RUNNING: set[tuple[str, int]] = set()
 ACTIVE = ("pending", "rendering", "ocr", "segmenting", "formatting")
-SUBDIRS = ("entries", "scans", "originals")
+SUBDIRS = ("entries", "scans", "originals", "recordings")
 
 
 class NotAVault(Exception):
@@ -39,6 +40,7 @@ class Vault:
         init_db(self.engine)
         self.factory = sessionmaker(self.engine, expire_on_commit=False)
         self.store = EntryStore(self.root)
+        self.recordings = RecordingStore(self.root)
         self._recover_interrupted()
 
     def _recover_interrupted(self) -> None:

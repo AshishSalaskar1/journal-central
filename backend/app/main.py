@@ -1,7 +1,7 @@
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-from .routers import entries, export, imports, vault
+from .routers import entries, export, imports, recordings, vault
 
 app = FastAPI(title="Journal Central")
 app.add_middleware(
@@ -15,6 +15,7 @@ app.include_router(vault.router, prefix="/api")
 app.include_router(imports.router, prefix="/api")
 app.include_router(entries.router, prefix="/api")
 app.include_router(export.router, prefix="/api")
+app.include_router(recordings.router, prefix="/api")
 
 
 @app.get("/api/health")

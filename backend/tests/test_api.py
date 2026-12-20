@@ -5,7 +5,17 @@ from app.config import settings
 from app.main import app
 from app.services.entries import Entry
 from app.services.foundry import get_llm
+from app.services.speech import get_speech
 from app.vault import Vault, get_vault, initialize
+
+
+class FakeSpeech:
+    def __init__(self):
+        self.calls = 0
+
+    def transcribe(self, audio, content_type):
+        self.calls += 1
+        return "um hello this is my note"
 
 
 class FakeLLM:
@@ -19,6 +29,11 @@ class FakeLLM:
 
     def format_markdown(self, text):
         return f"**{text}**"
+
+    def format_transcript(self, text):
+        if getattr(self, "fail_transcript", False):
+            raise RuntimeError("llm down")
+        return f"Formatted: {text}"
 
     def chat_json(self, system, user):
         return {
@@ -36,6 +51,8 @@ def ctx(tmp_path, monkeypatch):
     llm = FakeLLM()
     app.dependency_overrides[get_vault] = lambda: vault
     app.dependency_overrides[get_llm] = lambda: llm
+    speech = FakeSpeech()
+    app.dependency_overrides[get_speech] = lambda: speech
     yield TestClient(app), vault, llm
     app.dependency_overrides.clear()
 
@@ -290,3 +307,74 @@ def test_import_interrupted_by_restart_becomes_retryable(ctx):
         a, b = (db.get(Import, i) for i in ids)
         assert a.status == "review_ocr" and [p.ocr_status for p in a.pages] == ["done", "failed"]
         assert b.status == "failed" and "upload" in b.error
+
+
+def add_note(client, date="2025-03-05", name="Morning walk.m4a"):
+    return client.post("/api/recordings", files={"file": (name, b"fake-audio", "audio/mp4")}, data={"date": date})
+
+
+def test_voice_note_lives_beside_entry_and_streams_back(ctx):
+    client, vault, _ = ctx
+    client.post("/api/entries", json={"date": "2025-03-05", "text": "journal"})
+    r = add_note(client)
+    assert r.status_code == 201, r.text
+    rec = r.json()
+    assert rec["date"] == "2025-03-05" and rec["title"] == "Morning walk" and rec["transcript"] is None
+    assert (vault.root / "recordings" / f"{rec['id']}.m4a").is_file()
+    assert [x["id"] for x in client.get("/api/recordings", params={"from_": "2025-03-05", "to": "2025-03-05"}).json()] == [rec["id"]]
+    audio = client.get(f"/api/recordings/{rec['id']}/audio")
+    assert audio.content == b"fake-audio" and audio.headers["content-type"] == "audio/mp4"
+    assert client.get(f"/api/recordings/{rec['id']}/audio", headers={"Range": "bytes=0-3"}).content == b"fake"
+    assert "attachment" in client.get(f"/api/recordings/{rec['id']}/audio?download=true").headers["content-disposition"]
+
+
+def test_voice_note_rejects_non_audio_and_bad_ids(ctx):
+    client, _, _ = ctx
+    assert client.post("/api/recordings", files={"file": ("a.pdf", b"x", "application/pdf")}, data={"date": "2025-03-05"}).status_code == 422
+    assert client.post("/api/recordings", files={"file": ("a.mp3", b"x", "audio/mpeg")}, data={"date": "nope"}).status_code == 422
+    assert client.get("/api/recordings/..%2F..%2Fx/audio").status_code == 404
+
+
+def test_transcript_only_on_request_and_retry_skips_speech(ctx):
+    client, vault, llm = ctx
+    rid = add_note(client).json()["id"]
+    speech = app.dependency_overrides[get_speech]()
+    assert speech.calls == 0  # uploading never transcribes
+    llm.fail_transcript = True
+    assert client.post(f"/api/recordings/{rid}/transcript").status_code == 502
+    llm.fail_transcript = False
+    r = client.post(f"/api/recordings/{rid}/transcript")
+    assert r.json()["transcript"] == "Formatted: um hello this is my note"
+    assert speech.calls == 1  # the raw text from the first attempt was reused
+    assert (vault.root / "recordings" / f"{rid}.transcript.md").is_file()
+    assert client.get("/api/recordings", params={"q": "hello this"}).json()[0]["id"] == rid
+    assert client.delete(f"/api/recordings/{rid}/transcript").json()["transcript"] is None
+
+
+def test_delete_voice_note_moves_files_to_trash(ctx):
+    client, vault, _ = ctx
+    rid = add_note(client).json()["id"]
+    assert client.delete(f"/api/recordings/{rid}").status_code == 204
+    assert client.get("/api/recordings").json() == []
+    assert any((vault.meta / "trash" / "recordings").glob(f"{rid}.*"))
+
+
+def test_upload_transcript_with_audio_and_reupload_or_regenerate(ctx):
+    client, vault, _ = ctx
+    r = client.post(
+        "/api/recordings",
+        files={"file": ("a.mp3", b"x", "audio/mpeg"), "transcript": ("a.txt", "my own words".encode(), "text/plain")},
+        data={"date": "2025-03-05"},
+    )
+    rec = r.json()
+    assert rec["transcript"] == "my own words" and rec["transcript_source"] == "upload"
+    speech = app.dependency_overrides[get_speech]()
+    assert speech.calls == 0
+    r = client.post(f"/api/recordings/{rec['id']}/transcript/upload", files={"file": ("b.md", b"second version", "text/markdown")})
+    assert r.json()["transcript"] == "second version"
+    r = client.post(f"/api/recordings/{rec['id']}/transcript")
+    assert r.json()["transcript_source"] == "ai" and speech.calls == 1
+    r = client.post(f"/api/recordings/{rec['id']}/transcript")  # regenerate runs speech again
+    assert speech.calls == 2
+    assert client.post(f"/api/recordings/{rec['id']}/transcript/upload", files={"file": ("c.txt", b"  ", "text/plain")}).status_code == 422
+    assert client.post("/api/recordings", files={"file": ("a.mp3", b"x", "audio/mpeg"), "transcript": ("c.txt", b"\xff\xfe\x00", "text/plain")}, data={"date": "2025-03-05"}).status_code == 422

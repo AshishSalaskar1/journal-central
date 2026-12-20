@@ -95,3 +95,16 @@ class FormatIn(BaseModel):
 
 class FormatOut(BaseModel):
     text: str
+
+
+class RecordingOut(BaseModel):
+    id: str
+    date: str
+    title: str
+    filename: str
+    content_type: str
+    size: int
+    created: str
+    transcript: str | None
+    has_raw: bool
+    transcript_source: str | None

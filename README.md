@@ -54,6 +54,12 @@ The review screen puts every detected entry next to its scanned page. Dates are 
 
 Highlights follow a strict rule. An entry is only highlighted where the writer underlined, highlighted, or colored the words on the page. The app never decides for itself what is important.
 
+### Attach voice notes
+
+On the Import page, switch to **Voice note** and drop an audio file (MP3, M4A, WAV, OGG, FLAC, AAC, WebM, AMR and more) with a date, or use **Voice note** on the Journal page. The file is copied into the vault's `recordings` folder with no processing, and shows up under that day's entry with a player and a download button.
+
+**Get transcript** on a voice note sends the audio to Azure AI Speech, then has your Azure OpenAI deployment turn the text into a formatted transcript, saved next to the audio. It only runs when you click it. Set `AZURE_SPEECH_KEY` and either `AZURE_SPEECH_ENDPOINT` or `AZURE_SPEECH_REGION` in `.env` first.
+
 ### Export a range of days
 
 Pick a date range, then choose a format.
