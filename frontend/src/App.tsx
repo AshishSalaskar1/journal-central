@@ -35,6 +35,7 @@ const readRoute = (): Route => (location.hash === '#/import' ? 'import' : 'journ
 function Shell({ vault, onSwitch }: { vault: VaultInfo; onSwitch: () => void }) {
   const [route, setRoute] = useState<Route>(readRoute)
   const [theme, setTheme] = useTheme()
+  const [calendarSlot, setCalendarSlot] = useState<HTMLDivElement | null>(null)
   const imports = useImports()
 
   useEffect(() => {
@@ -83,9 +84,10 @@ function Shell({ vault, onSwitch }: { vault: VaultInfo; onSwitch: () => void }) 
             </button>
           ))}
         </div>
+        <div ref={setCalendarSlot} className="sidebar-calendar-slot" />
       </aside>
       <main key={route} className="page">
-        {route === 'journal' ? <Journal go={go} /> : <ImportPage imports={imports} go={go} />}
+        {route === 'journal' ? <Journal go={go} calendarSlot={calendarSlot} /> : <ImportPage imports={imports} go={go} />}
       </main>
     </div>
   )

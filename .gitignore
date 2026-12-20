@@ -13,6 +13,7 @@ data/
 
 # Agent and tooling scratch
 .copilot-tracking/
+.archify/
 
 # Python
 backend/.venv/

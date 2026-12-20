@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
+import { createPortal } from 'react-dom'
 import { api, ApiError, type Entry } from './api'
 import type { Route } from './App'
 import Md from './Markdown'
@@ -12,7 +13,7 @@ const wordCount = (s: string) => (s.trim() ? s.trim().split(/\s+/).length : 0)
 const today = () => new Date().toLocaleDateString('sv-SE')
 const longDate = (d: string) => parse(d).toLocaleDateString(undefined, { month: 'long', day: 'numeric' })
 
-export default function Journal({ go }: { go: (r: Route) => void }) {
+export default function Journal({ go, calendarSlot }: { go: (r: Route) => void; calendarSlot: HTMLElement | null }) {
   const { toast, confirm } = useUI()
   const [entries, setEntries] = useState<Entry[]>([])
   const [loaded, setLoaded] = useState(false)
@@ -25,6 +26,8 @@ export default function Journal({ go }: { go: (r: Route) => void }) {
   const [exporting, setExporting] = useState(false)
   const [selecting, setSelecting] = useState(false)
   const [picked, setPicked] = useState<Set<string>>(new Set())
+  const [calendarMonth, setCalendarMonth] = useState<string | null>(null)
+  const [calendarSelection, setCalendarSelection] = useState<string | null>(null)
   const search = useRef<HTMLInputElement>(null)
 
   async function load(query = q) {
@@ -69,6 +72,34 @@ export default function Journal({ go }: { go: (r: Route) => void }) {
     }
     return groups
   }, [entries])
+
+  const minCalendarMonth = months.at(-1)?.key
+  const maxCalendarMonth = months[0]?.key
+  const requestedCalendarMonth = calendarMonth ?? maxCalendarMonth ?? today().slice(0, 7)
+  const visibleCalendarMonth =
+    minCalendarMonth && maxCalendarMonth &&
+    (requestedCalendarMonth < minCalendarMonth || requestedCalendarMonth > maxCalendarMonth)
+      ? maxCalendarMonth
+      : requestedCalendarMonth
+
+  const [calendarYear, calendarMonthNumber] = visibleCalendarMonth.split('-').map(Number)
+  const firstWeekday = new Date(calendarYear, calendarMonthNumber - 1, 1).getDay()
+  const daysInCalendarMonth = new Date(calendarYear, calendarMonthNumber, 0).getDate()
+  const calendarEntryDates = new Set(entries.map((entry) => entry.date))
+  const calendarEntryCount = entries.filter((entry) => entry.date.startsWith(visibleCalendarMonth)).length
+
+  function moveCalendarMonth(amount: number) {
+    const date = parse(`${visibleCalendarMonth}-01`)
+    date.setMonth(date.getMonth() + amount)
+    setCalendarMonth(`${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}`)
+  }
+
+  function jumpToEntry(date: string) {
+    setCalendarSelection(date)
+    const entry = document.getElementById(`entry-${date}`)
+    entry?.focus({ preventScroll: true })
+    entry?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+  }
 
   function toggleOriginal(on: boolean) {
     setOriginal(on)
@@ -226,6 +257,64 @@ export default function Journal({ go }: { go: (r: Route) => void }) {
         </section>
       )}
 
+      {calendarSlot && loaded && entries.length > 0 && createPortal(
+        <section className="calendar" aria-label="Journal calendar">
+          <div className="calendar-head">
+            <div>
+              <h2 className="calendar-title">
+                {parse(`${visibleCalendarMonth}-01`).toLocaleDateString(undefined, { month: 'long', year: 'numeric' })}
+              </h2>
+              <p className="calendar-hint">Select a marked day to jump to its entry.</p>
+            </div>
+            <div className="calendar-nav">
+              <button
+                className="icon-btn"
+                aria-label="Previous month"
+                disabled={!minCalendarMonth || visibleCalendarMonth <= minCalendarMonth}
+                onClick={() => moveCalendarMonth(-1)}
+              >
+                <Icon name="left" size={16} />
+              </button>
+              <button
+                className="icon-btn"
+                aria-label="Next month"
+                disabled={!maxCalendarMonth || visibleCalendarMonth >= maxCalendarMonth}
+                onClick={() => moveCalendarMonth(1)}
+              >
+                <Icon name="right" size={16} />
+              </button>
+            </div>
+          </div>
+          <div className="calendar-weekdays" aria-hidden="true">
+            {['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'].map((day) => <span key={day}>{day}</span>)}
+          </div>
+          <div className="calendar-days">
+            {Array.from({ length: firstWeekday }, (_, i) => <span key={`blank-${i}`} aria-hidden="true" />)}
+            {Array.from({ length: daysInCalendarMonth }, (_, i) => {
+              const day = i + 1
+              const date = `${visibleCalendarMonth}-${String(day).padStart(2, '0')}`
+              const hasEntry = calendarEntryDates.has(date)
+              const label = parse(date).toLocaleDateString(undefined, { weekday: 'long', month: 'long', day: 'numeric', year: 'numeric' })
+              return (
+                <button
+                  key={date}
+                  className={`calendar-day ${hasEntry ? 'has-entry' : ''} ${calendarSelection === date ? 'selected' : ''}`}
+                  disabled={!hasEntry}
+                  aria-label={`${label}${hasEntry ? ', entry' : ', no entry'}`}
+                  aria-pressed={calendarSelection === date}
+                  onClick={() => jumpToEntry(date)}
+                >
+                  <span>{day}</span>
+                  {hasEntry && <span className="calendar-dot" aria-hidden="true" />}
+                </button>
+              )
+            })}
+          </div>
+          <p className="calendar-count">{calendarEntryCount} {calendarEntryCount === 1 ? 'entry' : 'entries'} this month</p>
+        </section>,
+        calendarSlot,
+      )}
+
       {!loaded && (
         <div className="timeline" aria-hidden="true">
           {[0, 1, 2].map((i) => (
@@ -279,7 +368,10 @@ export default function Journal({ go }: { go: (r: Route) => void }) {
               const d = parse(e.date)
               return (
                 <article
-                  className={`entry ${original ? 'split' : ''} ${isPicked ? 'picked' : ''}`}
+                  id={`entry-${e.date}`}
+                  tabIndex={-1}
+                  aria-label={`Journal entry for ${e.date}`}
+                  className={`entry ${original ? 'split' : ''} ${isPicked ? 'picked' : ''} ${calendarSelection === e.date ? 'calendar-selected' : ''}`}
                   key={e.date}
                   style={{ ['--i' as string]: Math.min(i, 8) }}
                 >
